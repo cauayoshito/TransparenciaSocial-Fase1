@@ -7,9 +7,9 @@ import {
   getUserContext,
   getOrganizationMemberships,
 } from "@/services/membership.service";
-import { listInstitutionalEntitiesForOrganizations } from "@/services/institutional-entities.service";
-import { createProject } from "@/services/projects.service";
+import { getActiveLinksForOrganizations } from "@/services/financier-organization-links.service";
 import { getPrimaryRole } from "@/lib/roles";
+import { createClient } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
 
@@ -29,27 +29,21 @@ function encodeMsg(message: string) {
 }
 
 function normalizeProjectType(raw: string): ProjectType {
-  const normalized = String(raw ?? "")
-    .trim()
-    .toUpperCase();
-
-  if (normalized === "INCENTIVADO") return "INCENTIVADO";
-  if (normalized === "RECURSOS_PUBLICOS") return "RECURSOS_PUBLICOS";
-  if (normalized === "RECURSOS_PROPRIOS") return "RECURSOS_PROPRIOS";
+  const n = String(raw ?? "").trim().toUpperCase();
+  if (n === "INCENTIVADO") return "INCENTIVADO";
+  if (n === "RECURSOS_PUBLICOS") return "RECURSOS_PUBLICOS";
+  if (n === "RECURSOS_PROPRIOS") return "RECURSOS_PROPRIOS";
   return "INCENTIVADO";
 }
 
 function normalizeRole(value: unknown) {
-  return String(value ?? "")
-    .trim()
-    .toUpperCase();
+  return String(value ?? "").trim().toUpperCase();
 }
 
 function roleLabel(value: string | null | undefined) {
-  const normalized = normalizeRole(value);
-
-  if (normalized === "ORG_ADMIN") return "Administrador";
-  if (normalized === "ORG_MEMBER") return "Membro";
+  const n = normalizeRole(value);
+  if (n === "ORG_ADMIN") return "Administrador";
+  if (n === "ORG_MEMBER") return "Membro";
   return "Vínculo";
 }
 
@@ -111,10 +105,7 @@ function getInitialMetadataByProjectType(projectType: ProjectType) {
         sponsor: "",
         counterparties: [],
       },
-      schedule: {
-        ...base.schedule,
-        reporting_frequency: "mensal",
-      },
+      schedule: { ...base.schedule, reporting_frequency: "mensal" },
       accountability: {
         ...base.accountability,
         photos_expected: true,
@@ -145,10 +136,7 @@ function getInitialMetadataByProjectType(projectType: ProjectType) {
         work_plan_reference: "",
         accountability_deadline: "",
       },
-      schedule: {
-        ...base.schedule,
-        reporting_frequency: "mensal",
-      },
+      schedule: { ...base.schedule, reporting_frequency: "mensal" },
       accountability: {
         ...base.accountability,
         photos_expected: true,
@@ -180,10 +168,7 @@ function getInitialMetadataByProjectType(projectType: ProjectType) {
       internal_approval: "",
       main_investor: "",
     },
-    schedule: {
-      ...base.schedule,
-      reporting_frequency: "mensal",
-    },
+    schedule: { ...base.schedule, reporting_frequency: "mensal" },
     accountability: {
       ...base.accountability,
       photos_expected: true,
@@ -204,6 +189,9 @@ function getInitialMetadataByProjectType(projectType: ProjectType) {
   };
 }
 
+// ─────────────────────────────────────────────────────────────────
+// Server action inline — cria o projeto
+// ─────────────────────────────────────────────────────────────────
 async function createProjectAction(formData: FormData) {
   "use server";
 
@@ -220,32 +208,23 @@ async function createProjectAction(formData: FormData) {
 
     if (userRole !== "ORG") {
       redirect(
-        `/dashboard/projects?error=${encodeMsg(
-          "Apenas organizações sociais podem criar projetos."
-        )}`
+        `/dashboard/projects?error=${encodeMsg("Apenas organizações sociais podem criar projetos.")}`
       );
     }
 
     const membership = memberships.find(
-      (item) => item.organization_id === organizationId
+      (m) => m.organization_id === organizationId
     );
 
-    const membershipRole = normalizeRole(membership?.role);
-
-    if (membershipRole !== "ORG_ADMIN") {
+    if (normalizeRole(membership?.role) !== "ORG_ADMIN") {
       redirect(
-        `/dashboard/projects?error=${encodeMsg(
-          "Apenas administradores da organização podem criar projetos."
-        )}`
+        `/dashboard/projects?error=${encodeMsg("Apenas administradores da organização podem criar projetos.")}`
       );
     }
-  } catch (error) {
-    if (isRedirectError(error)) throw error;
-
+  } catch (e) {
+    if (isRedirectError(e)) throw e;
     redirect(
-      `/dashboard/projects?error=${encodeMsg(
-        "Não foi possível validar suas permissões para criar o projeto."
-      )}`
+      `/dashboard/projects?error=${encodeMsg("Não foi possível validar suas permissões.")}`
     );
   }
 
@@ -255,57 +234,88 @@ async function createProjectAction(formData: FormData) {
   );
   const description = String(formData.get("description") ?? "").trim();
   const organizationId = String(formData.get("organization_id") ?? "").trim();
-  const linkedEntityId = String(formData.get("linked_entity_id") ?? "").trim();
+  const financierLinkId = String(formData.get("financier_link_id") ?? "").trim();
 
   if (!title) {
-    redirect(
-      `/dashboard/projects/new?error=${encodeMsg("Informe o nome do projeto.")}`
-    );
+    redirect(`/dashboard/projects/new?error=${encodeMsg("Informe o nome do projeto.")}`);
   }
-
   if (!organizationId) {
     redirect(
-      `/dashboard/projects/new?error=${encodeMsg(
-        "Você precisa estar vinculado a uma organização para criar um projeto."
-      )}`
+      `/dashboard/projects/new?error=${encodeMsg("Organização não selecionada.")}`
     );
   }
-
-  if (!linkedEntityId) {
+  if (!financierLinkId) {
     redirect(
-      `/dashboard/projects/new?error=${encodeMsg(
-        "Selecione um financiador cadastrado da organização."
-      )}`
+      `/dashboard/projects/new?error=${encodeMsg("Selecione um financiador ativo da organização.")}`
     );
   }
 
-  const initialMetadata = getInitialMetadataByProjectType(projectType);
+  // Validar o link server-side e resolver investor_id
+  const db = createClient() as any;
+  const { data: linkRow, error: linkErr } = await db
+    .from("organization_investor_links")
+    .select("investor_id, organization_id, status")
+    .eq("id", financierLinkId)
+    .eq("organization_id", organizationId)
+    .eq("status", "ACTIVE")
+    .maybeSingle();
+
+  if (linkErr || !linkRow) {
+    redirect(
+      `/dashboard/projects/new?error=${encodeMsg("Vínculo com financiador inativo ou inválido.")}`
+    );
+  }
+
+  const investorId = linkRow.investor_id as string;
 
   try {
-    const project = await createProject({
-      title,
-      description: description || null,
-      project_type: projectType,
-      organization_id: organizationId,
-      linked_entity_id: linkedEntityId,
-      metadata: initialMetadata as any,
-    });
+    // Usar phi_create_project RPC — já aceita investor_id diretamente
+    // sem necessidade de linked_entity_id (campo legado)
+    const { data: projectId, error: rpcErr } = await db.rpc(
+      "phi_create_project",
+      {
+        p_user_id: user.id,
+        p_org_id: organizationId,
+        p_investor_id: investorId,
+        p_title: title,
+        p_description: description || null,
+        p_project_type: projectType,
+      }
+    );
 
-    redirect(`/dashboard/projects/${project.id}?tab=overview`);
-  } catch (error) {
-    if (isRedirectError(error)) {
-      throw error;
+    if (rpcErr || !projectId) {
+      throw new Error(
+        rpcErr?.message ?? "phi_create_project não retornou um ID válido."
+      );
     }
 
+    // Vincular criador como OWNER em project_memberships
+    await db.from("project_memberships").upsert(
+      {
+        project_id: projectId,
+        user_id: user.id,
+        role: "OWNER",
+        created_by: user.id,
+      },
+      { onConflict: "project_id,user_id" }
+    );
+
+    redirect(`/dashboard/projects/${projectId}?tab=overview`);
+  } catch (e) {
+    if (isRedirectError(e)) throw e;
+
     const message =
-      error instanceof Error && error.message
-        ? error.message
-        : "Não foi possível criar o projeto agora. Revise o financiador vinculado e tente novamente.";
+      e instanceof Error && e.message
+        ? e.message
+        : "Não foi possível criar o projeto. Tente novamente.";
 
     redirect(`/dashboard/projects/new?error=${encodeMsg(message)}`);
   }
 }
 
+// ─────────────────────────────────────────────────────────────────
+// Page component
+// ─────────────────────────────────────────────────────────────────
 export default async function NewProjectPage({ searchParams }: Props) {
   const user = await requireUser();
 
@@ -319,64 +329,52 @@ export default async function NewProjectPage({ searchParams }: Props) {
 
   if (role !== "ORG") {
     redirect(
-      `/dashboard/projects?error=${encodeMsg(
-        "Apenas organizações sociais podem criar projetos."
-      )}`
+      `/dashboard/projects?error=${encodeMsg("Apenas organizações sociais podem criar projetos.")}`
     );
   }
 
   const memberships = await getOrganizationMemberships(user.id);
-
   const adminMemberships = memberships.filter(
-    (membership) => normalizeRole(membership.role) === "ORG_ADMIN"
+    (m) => normalizeRole(m.role) === "ORG_ADMIN"
   );
 
   if (adminMemberships.length === 0) {
     redirect(
-      `/dashboard/projects?error=${encodeMsg(
-        "Apenas administradores da organização podem criar projetos."
-      )}`
+      `/dashboard/projects?error=${encodeMsg("Apenas administradores da organização podem criar projetos.")}`
     );
   }
 
   const errorMessage = readQueryValue(searchParams?.error);
 
-  const availableOrganizations = adminMemberships.filter((membership) =>
-    Boolean(membership.organization_id)
-  );
-
-  const hasOrganizations = availableOrganizations.length > 0;
-
-  const organizationIds = availableOrganizations
-    .map((membership) => membership.organization_id)
+  const organizationIds = adminMemberships
+    .map((m) => m.organization_id)
     .filter(Boolean) as string[];
 
-  const institutionalEntities =
+  // Busca vínculos ativos (financiadores que convidaram estas orgs)
+  const activeLinks =
     organizationIds.length > 0
-      ? await listInstitutionalEntitiesForOrganizations(organizationIds)
+      ? await getActiveLinksForOrganizations(organizationIds)
       : [];
 
-  const activeEntities = institutionalEntities.filter(
-    (entity) => String(entity.status ?? "").toUpperCase() === "ACTIVE"
-  );
+  const hasOrganizations = adminMemberships.length > 0;
+  const hasLinks = activeLinks.length > 0;
 
-  const hasEntities = activeEntities.length > 0;
+  const defaultOrgId = adminMemberships[0]?.organization_id ?? "";
 
-  const defaultOrgId = availableOrganizations[0]?.organization_id ?? "";
-
-  const organizationOptions = availableOrganizations.map((membership) => ({
-    id: membership.organization_id,
+  const organizationOptions = adminMemberships.map((m) => ({
+    id: m.organization_id,
     label:
-      (membership.organization?.name ?? "Organização sem nome") +
-      " - " +
-      roleLabel(membership.role),
+      (m.organization?.name ?? "Organização sem nome") +
+      " — " +
+      roleLabel(m.role),
   }));
 
-  const entityOptions = activeEntities.map((entity) => ({
-    id: entity.id,
-    organization_id: entity.organization_id,
-    display_name: entity.display_name,
-    entity_type: entity.entity_type,
+  const financierLinkOptions = activeLinks.map((link) => ({
+    id: link.id,
+    investor_id: link.investor_id,
+    investor_name: link.investor_name,
+    organization_id: link.organization_id,
+    is_legacy: link.is_legacy,
   }));
 
   return (
@@ -409,15 +407,14 @@ export default async function NewProjectPage({ searchParams }: Props) {
       {!hasOrganizations && (
         <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
           Você ainda não tem vínculo administrativo com uma organização. Peça
-          acesso a um administrador para poder criar projetos.
+          acesso a um administrador.
         </div>
       )}
 
-      {hasOrganizations && !hasEntities && (
-        <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
-          Nenhum financiador (empresa ou órgão público) foi cadastrado ainda
-          para suas organizações. Entre em contato com o administrador para
-          vincular um financiador antes de criar um projeto.
+      {hasOrganizations && !hasLinks && (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
+          Sua organização ainda não tem nenhum financiador ativo. Aguarde o
+          convite de um financiador antes de criar projetos.
         </div>
       )}
 
@@ -447,9 +444,9 @@ export default async function NewProjectPage({ searchParams }: Props) {
       <NewProjectForm
         action={createProjectAction}
         organizations={organizationOptions}
-        entities={entityOptions}
+        financierLinks={financierLinkOptions}
         defaultOrganizationId={defaultOrgId}
-        canSubmit={hasOrganizations && hasEntities}
+        canSubmit={hasOrganizations && hasLinks}
       />
     </main>
   );
